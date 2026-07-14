@@ -1,0 +1,63 @@
+sequenceDiagram
+    autonumber
+    participant C as MCP Client
+    participant A as API Task (FastMCP)
+    participant R as Redis
+    participant D as DynamoDB
+    participant Q as SQS
+    participant W as Worker Task
+    participant S as S3
+    participant L as Anthropic API
+
+    Note over C,A: --- Submit phase: always fast, never blocks ---
+    C->>A: tools/call submit_summary_job(repo, base, head)
+    A->>R: EVAL rate_limit.lua (req/min + token budget)
+    R-->>A: allowed, remaining
+    A->>A: Payload guard: diff size <= threshold?
+    A->>D: PutItem job_id=uuid, status=PENDING
+    A->>Q: SendMessage {job_id, diff_ref}
+    A-->>C: {job_id, status: PENDING, poll_after_ms: 2000}
+    Note right of C: connection closes in ~50ms<br/>ALB timeout never at risk
+
+    Note over Q,W: --- Execute phase: scales independently ---
+    W->>Q: ReceiveMessage (long poll 20s)
+    Q-->>W: {job_id, diff_ref}
+    W->>D: ConditionalUpdate status PENDING->RUNNING
+    Note right of W: idempotency: if not PENDING,<br/>ack and drop (dedup on redelivery)
+    W->>S: GetObject raw diff
+    S-->>W: diff blob
+    W->>W: DiffChunker: token-aware split
+
+    loop per chunk
+        W->>L: POST /v1/messages (async httpx)
+        alt 200 OK
+            L-->>W: summary chunk
+            W->>R: INCRBY tokens_spent:{principal}
+        else 429 / 5xx
+            L-->>W: error
+            W->>W: exponential backoff + jitter
+            Note right of W: 5 consecutive fails -><br/>CircuitBreaker OPEN (30s)
+        end
+    end
+
+    W->>S: PutObject result
+    W->>D: UpdateItem status=DONE, result_ref
+    W->>Q: DeleteMessage (ack)
+
+    Note over C,D: --- Poll phase ---
+    C->>A: tools/call get_job_status(job_id)
+    A->>D: GetItem job_id
+    D-->>A: status=DONE, result_ref
+    A->>S: GetObject result
+    A-->>C: {status: DONE, summary: "..."}
+
+    Note over Q,W: --- Failure path ---
+    rect rgb(255, 235, 235)
+        W--xL: breaker OPEN / retries exhausted
+        W->>D: UpdateItem status=FAILED, error
+        Note right of Q: 3 failed receives -> DLQ<br/>CloudWatch alarm on DLQ depth > 0
+    end
+
+    Note over Q,W: --- Spike behavior ---
+    Note right of Q: queue depth spikes ->
+    Note right of W: App Auto Scaling adds workers<br/>(target: 10 msgs / task)<br/>API tier unaffected, stays responsive

@@ -1,0 +1,88 @@
+flowchart TB
+    subgraph Client["MCP Client Layer"]
+        IDE["IDE / Claude Desktop<br/>(MCP Client)"]
+    end
+
+    subgraph Edge["AWS Edge and Network"]
+        R53["Route 53 (DNS)"]
+        WAF["AWS WAF<br/>rate rules + IP allowlist"]
+        ALB["Application Load Balancer<br/>TLS termination via ACM"]
+    end
+
+    subgraph Fargate["ECS Fargate Task - FastMCP Container (Python 3.12, uvicorn)"]
+        direction TB
+        Transport["Streamable HTTP Transport<br/>POST /mcp - JSON-RPC 2.0"]
+        subgraph MW["ASGI Middleware Chain (outer to inner)"]
+            direction TB
+            M1["1. Request Logging<br/>structlog + correlation_id"]
+            M2["2. Error Boundary<br/>maps exc to MCP error envelope"]
+            M3["3. JWT Auth<br/>RS256 verify, cached JWKS"]
+            M4["4. Token-Bucket Limiter<br/>per-principal, Redis-backed"]
+        end
+        Router["MCP Tool Router / Dispatcher"]
+        subgraph Tools["Registered MCP Tools (@mcp.tool)"]
+            direction TB
+            T1["get_diff(repo, base, head)"]
+            T2["summarize_diff(diff_id)"]
+            T3["review_diff(diff_id, ruleset)"]
+        end
+        subgraph Svc["Async Service Layer"]
+            direction TB
+            GH["GitHubClient<br/>async httpx, retry + backoff"]
+            LLM["LLMClient<br/>async httpx to Anthropic"]
+            Cache["CacheService"]
+            Store["ArtifactStore"]
+        end
+    end
+
+    subgraph Data["Data and Cache Layer"]
+        Redis["ElastiCache Redis<br/>rate counters + diff cache (TTL)"]
+        S3["S3 Bucket<br/>raw diffs + summaries, SSE-KMS"]
+        DDB["DynamoDB<br/>diff metadata + audit trail"]
+        SM["Secrets Manager<br/>GitHub token, Anthropic key"]
+    end
+
+    subgraph Ext["External Services"]
+        GHAPI["GitHub REST / GraphQL API"]
+        ANTH["Anthropic Messages API"]
+    end
+
+    subgraph Obs["Observability"]
+        CW["CloudWatch Logs + Metrics"]
+        XR["AWS X-Ray traces"]
+    end
+
+    subgraph CICD["CI/CD Pipeline"]
+        GHA["GitHub Actions<br/>OIDC to AssumeRole"]
+        ECR["Amazon ECR"]
+    end
+
+    IDE -->|HTTPS| R53
+    R53 --> WAF --> ALB
+    ALB -->|":8000"| Transport
+    Transport --> M1 --> M2 --> M3 --> M4 --> Router
+    Router --> T1 & T2 & T3
+
+    T1 --> GH
+    T1 --> Store
+    T2 --> Cache
+    T2 --> Store
+    T2 --> LLM
+    T3 --> Store
+    T3 --> LLM
+
+    GH -->|fetch diff| GHAPI
+    LLM -->|summarize / review| ANTH
+    Cache <--> Redis
+    M4 <--> Redis
+    Store <--> S3
+    Store --> DDB
+    GH -.->|read secret| SM
+    LLM -.->|read secret| SM
+
+    Fargate -.-> CW
+    Fargate -.-> XR
+
+    GHA -->|push image| ECR
+    GHA -->|update service| Fargate
+    ECR -.->|pull image| Fargate

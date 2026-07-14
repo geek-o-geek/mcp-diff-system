@@ -1,0 +1,100 @@
+flowchart TB
+    subgraph Client["MCP Client Layer"]
+        IDE["IDE / Claude Desktop<br/>MCP Client"]
+    end
+
+    subgraph Edge["AWS Edge"]
+        R53["Route 53"]
+        WAF["AWS WAF<br/>IP allowlist + coarse rate rules"]
+        ALB["ALB - TLS via ACM<br/>idle_timeout 120s<br/>deregistration_delay 30s"]
+    end
+
+    subgraph API["ECS Service: API Tier - min 2 tasks, 2 AZ"]
+        direction TB
+        Transport["FastMCP Streamable HTTP<br/>POST /mcp - JSON-RPC 2.0<br/>uvicorn, Python 3.12"]
+        subgraph MW["Middleware Chain"]
+            direction TB
+            M1["1 Logging - correlation_id"]
+            M2["2 Error Boundary"]
+            M3["3 JWT Auth - RS256<br/>JWKS cache TTL 15m"]
+            M4["4 Rate Limit - atomic Lua<br/>req/min AND token budget"]
+            M5["5 Payload Guard<br/>reject diff > N lines"]
+        end
+        subgraph Tools["MCP Tools"]
+            direction TB
+            T1["get_diff - sync, fast path"]
+            T2["submit_summary_job -> job_id"]
+            T3["get_job_status - job_id"]
+            T4["submit_review_job -> job_id"]
+        end
+        GH["GitHubClient<br/>httpx + retry/backoff<br/>CircuitBreaker"]
+        SecCache["SecretsCache<br/>TTL 5m, refresh on 401"]
+    end
+
+    subgraph Queue["Async Job Plane"]
+        direction TB
+        SQS["SQS Standard Queue<br/>visibility 300s"]
+        DLQ["SQS DLQ<br/>maxReceiveCount 3"]
+        SQS -->|"poison msgs"| DLQ
+    end
+
+    subgraph Workers["ECS Service: Worker Tier - autoscaled on queue depth"]
+        direction TB
+        W["Worker: long-poll SQS<br/>idempotency key = job_id"]
+        Chunk["DiffChunker<br/>split by file/hunk, token-aware"]
+        LLM["LLMClient - async httpx<br/>CircuitBreaker + 429 backoff<br/>token accounting"]
+    end
+
+    subgraph Data["Data Tier"]
+        direction TB
+        Redis["ElastiCache Redis<br/>Multi-AZ + replica<br/>rate buckets, job cache, JWKS"]
+        S3["S3 - SSE-KMS<br/>raw diffs + results<br/>lifecycle 30d"]
+        DDB["DynamoDB - jobs table<br/>PK job_id, status, TTL<br/>+ audit trail"]
+        SM["Secrets Manager"]
+    end
+
+    subgraph Ext["External"]
+        GHAPI["GitHub API<br/>5000 req/hr"]
+        ANTH["Anthropic Messages API"]
+    end
+
+    subgraph Obs["Observability + Scaling Signals"]
+        CW["CloudWatch<br/>metrics: queue_depth, p99,<br/>breaker_state, tokens_spent"]
+        XR["X-Ray traces"]
+        ASG["App Auto Scaling<br/>API: CPU + in-flight reqs<br/>Worker: ApproxNumMsgs / task"]
+    end
+
+    IDE -->|HTTPS| R53 --> WAF --> ALB --> Transport
+    Transport --> M1 --> M2 --> M3 --> M4 --> M5 --> Tools
+
+    T1 --> GH
+    T2 -->|"1 write job PENDING"| DDB
+    T2 -->|"2 enqueue"| SQS
+    T4 --> DDB
+    T4 --> SQS
+    T3 -->|"read status/result"| DDB
+    T3 -.->|"result ref"| S3
+
+    GH -->|fetch diff| GHAPI
+    GH -->|persist raw| S3
+    M3 <-->|JWKS| Redis
+    M4 <-->|Lua INCR| Redis
+    M3 -.-> SecCache
+    SecCache -.->|"on miss only"| SM
+
+    SQS -->|long poll| W
+    W --> Chunk --> LLM --> ANTH
+    W -->|"load diff"| S3
+    W -->|"write result"| S3
+    W -->|"status RUNNING/DONE/FAILED"| DDB
+    W -.-> SecCache
+    LLM -->|"token spend"| Redis
+
+    API -.-> CW
+    Workers -.-> CW
+    SQS -.->|"queue depth"| ASG
+    CW --> ASG
+    ASG -.->|scale| API
+    ASG -.->|scale| Workers
+    API -.-> XR
+    Workers -.-> XR
